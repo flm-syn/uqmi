@@ -25,6 +25,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <libgen.h>
+#include <sys/ioctl.h>
 #include "uqmi.h"
 #include "qmi-errors.h"
 #include "qmi-errors.c"
@@ -204,6 +209,135 @@ static void qmi_notify_read(struct ustream *us, int bytes)
 	}
 }
 
+/*
+ * Qualcomm SMD packet devices (msm_smd_pkt, /dev/smdcntlX) as found on the
+ * application processor of MDM9x07/MDM9x15 based modules (e.g. Quectel EC2x)
+ * carry plain QMUX frames, but the driver does not honour O_NONBLOCK:
+ * read() always sleeps until the next packet arrives. ustream-fd reads in a
+ * loop until it gets EAGAIN, so uqmi blocks forever after the first response.
+ *
+ * Every read() returns exactly one whole packet, so read only after poll()
+ * reports the fd readable, and keep doing that until it no longer is
+ * (ustream registers the fd edge triggered).
+ */
+#define SMD_PKT_IOCTL_MAGIC		(0xC2)
+#define SMD_PKT_IOCTL_BLOCKING_WRITE	_IOR(SMD_PKT_IOCTL_MAGIC, 0, unsigned int)
+
+/* largest QMUX frame: 16 bit length + interface byte */
+#define SMD_RX_MAX_LEN		(0xffff + 1)
+/* older msm_smd_pkt drivers reject reads larger than their buffer */
+#define SMD_RX_LEGACY_LEN	2048
+
+static bool qmi_smd_is_device(const char *path)
+{
+	char rpath[PATH_MAX];
+	const char *name;
+
+	if (!realpath(path, rpath))
+		return false;
+
+	name = basename(rpath);
+	return !strncmp(name, "smdcntl", 7) || !strncmp(name, "smdcnt_rev", 10);
+}
+
+static void qmi_smd_fatal(struct qmi_dev *qmi)
+{
+	struct qmi_request *req;
+
+	qmi->smd_dead = true;
+	uloop_fd_delete(&qmi->sf.fd);
+	while (!list_empty(&qmi->req)) {
+		req = list_first_entry(&qmi->req, struct qmi_request, list);
+		qmi_request_cancel(qmi, req);
+	}
+}
+
+static void qmi_smd_process(struct qmi_dev *qmi, uint8_t *buf, int len)
+{
+	struct qmi_msg *msg;
+	int msg_len;
+
+	dump_packet("Received packet", buf, len);
+	while (len >= (int) offsetof(struct qmi_msg, flags)) {
+		msg = (struct qmi_msg *) buf;
+		msg_len = le16_to_cpu(msg->qmux.len) + 1;
+		if (msg_len > len)
+			break;
+
+		qmi_process_msg(qmi, msg);
+		buf += msg_len;
+		len -= msg_len;
+	}
+}
+
+static void qmi_smd_read(struct qmi_dev *qmi)
+{
+	static uint8_t buf[SMD_RX_MAX_LEN];
+	struct pollfd pfd = {
+		.fd = qmi->sf.fd.fd,
+		.events = POLLIN,
+	};
+	ssize_t len;
+
+	while (1) {
+		if (poll(&pfd, 1, 0) < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+
+		if (!(pfd.revents & (POLLIN | POLLERR | POLLHUP)))
+			return;
+
+		len = read(pfd.fd, buf, qmi->smd_rx_len);
+		if (len < 0) {
+			if (errno == EINTR || errno == EAGAIN)
+				continue;
+
+			if (errno == EINVAL && qmi->smd_rx_len > SMD_RX_LEGACY_LEN) {
+				qmi->smd_rx_len = SMD_RX_LEGACY_LEN;
+				continue;
+			}
+
+			fprintf(stderr, "Read from SMD device failed: %s\n", strerror(errno));
+			qmi_smd_fatal(qmi);
+			return;
+		}
+
+		if (!len) {
+			qmi_smd_fatal(qmi);
+			return;
+		}
+
+		qmi_smd_process(qmi, buf, len);
+	}
+}
+
+static void qmi_smd_fd_cb(struct uloop_fd *fd, unsigned int events)
+{
+	struct qmi_dev *qmi = container_of(fd, struct qmi_dev, sf.fd);
+
+	if (events & ULOOP_READ)
+		qmi_smd_read(qmi);
+
+	/* leave write handling and error reporting to ustream */
+	qmi->smd_fd_cb(fd, events & ~ULOOP_READ);
+}
+
+static void qmi_smd_init(struct qmi_dev *qmi)
+{
+	unsigned int blocking = 1;
+
+	qmi->is_smd = true;
+	qmi->smd_rx_len = SMD_RX_MAX_LEN;
+
+	/* without this, writes fail with ENOMEM instead of waiting for room */
+	ioctl(qmi->sf.fd.fd, SMD_PKT_IOCTL_BLOCKING_WRITE, &blocking);
+
+	qmi->smd_fd_cb = qmi->sf.fd.cb;
+	qmi->sf.fd.cb = qmi_smd_fd_cb;
+}
+
 int qmi_request_start(struct qmi_dev *qmi, struct qmi_request *req, request_cb cb)
 {
 	struct qmi_msg *msg = qmi->buf;
@@ -232,6 +366,12 @@ int qmi_request_start(struct qmi_dev *qmi, struct qmi_request *req, request_cb c
 	req->cb = cb;
 	req->pending = true;
 	list_add(&req->list, &qmi->req);
+
+	if (qmi->smd_dead) {
+		/* the channel is gone, nothing will ever answer */
+		__qmi_request_complete(qmi, req, NULL);
+		return 0;
+	}
 
 	if (qmi->is_mbim) {
 		buf -= sizeof(struct mbim_command_message);
@@ -417,6 +557,9 @@ int qmi_device_open(struct qmi_dev *qmi, const char *path)
 	INIT_LIST_HEAD(&qmi->req);
 	qmi->ctl_tid = 1;
 	qmi->buf = msgbuf.u.buf;
+
+	if (qmi_smd_is_device(path))
+		qmi_smd_init(qmi);
 
 	return 0;
 }

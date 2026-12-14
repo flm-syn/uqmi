@@ -90,6 +90,13 @@ struct qmi_dev {
 	void *buf;
 
 	bool is_mbim;
+
+	/* Qualcomm SMD packet device (/dev/smdcntlX) on the modem's apps
+	 * processor: packet oriented, ignores O_NONBLOCK */
+	bool is_smd;
+	bool smd_dead;
+	uloop_fd_handler smd_fd_cb;
+	size_t smd_rx_len;
 };
 
 struct qmi_request {
